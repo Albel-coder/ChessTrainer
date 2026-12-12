@@ -4,7 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_chess_board/flutter_chess_board.dart' hide Color;
 import 'package:file_picker/file_picker.dart';
 import 'controllers/training_controller.dart';
-import 'controllers/training_session.dart' show MistakeType;
+import 'controllers/training_session.dart'
+    show MistakeType, LineOverview, LineSelectionMode;
 
 void main() => runApp(const MyApp());
 
@@ -52,23 +53,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
       final pgn = utf8.decode(result.files.single.bytes!);
 
       if (!mounted) return;
-      final choice = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('За кого тренируемся?'),
-          content: const Text('Выберите сторону, за которую вы играете.'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Белые'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Чёрные'),
-            ),
-          ],
-        ),
-      );
+      final choice = await _askSide();
       if (choice == null) return;
       await _training.loadPgn(pgn, playAsWhite: choice);
     } catch (e) {
@@ -79,37 +64,81 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
     }
   }
 
+  Future<bool?> _askSide() {
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('За кого тренируемся?'),
+        content: const Text('Выберите сторону, за которую вы играете.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Белые'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Чёрные'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _showSettings() async {
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('Настройки тренировки'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SwitchListTile(
-                title: const Text('Одна попытка'),
-                subtitle: const Text(
-                    'После ошибки сразу переходим к следующему ходу, '
-                        'показывая стрелку правильного ответа.'),
-                value: _training.singleAttempt,
-                onChanged: (v) {
-                  _training.toggleSingleAttempt(v);
-                  setLocal(() {});
-                },
-              ),
-              ListTile(
-                title: const Text('Очистить статистику'),
-                subtitle: const Text(
-                    'Удаляет SRS-прогресс для этого PGN.'),
-                trailing: const Icon(Icons.delete_outline),
-                onTap: () async {
-                  await _training.clearStats();
-                  if (ctx.mounted) Navigator.pop(ctx);
-                },
-              ),
-            ],
+          title: const Text('Настройки'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SwitchListTile(
+                  title: const Text('Одна попытка'),
+                  subtitle: const Text(
+                      'После ошибки — стрелка и переход к следующему ходу.'),
+                  value: _training.singleAttempt,
+                  onChanged: (v) {
+                    _training.toggleSingleAttempt(v);
+                    setLocal(() {});
+                  },
+                ),
+                SwitchListTile(
+                  title: const Text('Автостарт с первого слабого хода'),
+                  subtitle: const Text(
+                      'Линия начинается с хода, который просрочен '
+                          'или в котором были ошибки.'),
+                  value: _training.autoStartAtWeakMove,
+                  onChanged: (v) {
+                    _training.setAutoStartAtWeakMove(v);
+                    setLocal(() {});
+                  },
+                ),
+                ListTile(
+                  title: const Text('Режим выбора линии'),
+                  subtitle: Text(_modeLabel(_training.selectionMode)),
+                  trailing: const Icon(Icons.tune),
+                  onTap: () async {
+                    final mode = await _pickSelectionMode();
+                    if (mode != null) {
+                      await _training.setSelectionMode(mode);
+                      setLocal(() {});
+                    }
+                  },
+                ),
+                ListTile(
+                  title: const Text('Очистить SRS-статистику'),
+                  subtitle: const Text(
+                      'Удаляет интервалы повторений для этого PGN.'),
+                  trailing: const Icon(Icons.delete_outline),
+                  onTap: () async {
+                    await _training.clearStats();
+                    if (ctx.mounted) Navigator.pop(ctx);
+                  },
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -119,6 +148,119 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  String _modeLabel(LineSelectionMode m) => switch (m) {
+    LineSelectionMode.srs => 'SRS — сначала слабые и просроченные',
+    LineSelectionMode.sequential => 'По порядку',
+    LineSelectionMode.random => 'Случайно',
+  };
+
+  Future<LineSelectionMode?> _pickSelectionMode() {
+    return showDialog<LineSelectionMode>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Как выбирать следующую линию?'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, LineSelectionMode.srs),
+            child: const ListTile(
+              title: Text('SRS (рекомендуется)'),
+              subtitle: Text('Сначала самые слабые и просроченные ходы'),
+            ),
+          ),
+          SimpleDialogOption(
+            onPressed: () =>
+                Navigator.pop(ctx, LineSelectionMode.sequential),
+            child: const ListTile(
+              title: Text('По порядку'),
+              subtitle: Text('Первый неотработанный вариант'),
+            ),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, LineSelectionMode.random),
+            child: const ListTile(
+              title: Text('Случайно'),
+              subtitle: Text('Из неотработанных вариантов'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showLinesOverview() async {
+    if (!_training.isLoaded) return;
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AnimatedBuilder(
+          animation: _training,
+          builder: (context, _) {
+            final overviews = _training.lineOverviews;
+            return Scaffold(
+              appBar: AppBar(
+                title: Text('Все линии (${overviews.length})'),
+              ),
+              body: ListView.separated(
+                itemCount: overviews.length,
+                separatorBuilder: (_, __) => const Divider(height: 1),
+                itemBuilder: (ctx, i) {
+                  final ov = overviews[i];
+                  return _lineTile(ov, ctx);
+                },
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _lineTile(LineOverview ov, BuildContext ctx) {
+    final Color statusColor;
+    if (ov.accuracy < 0) {
+      statusColor = Colors.grey;
+    } else if (ov.accuracy >= 0.8) {
+      statusColor = Colors.green;
+    } else if (ov.accuracy >= 0.5) {
+      statusColor = Colors.orange;
+    } else {
+      statusColor = Colors.red;
+    }
+
+    final subtitleParts = <String>[];
+    if (ov.accuracy < 0) {
+      subtitleParts.add('нет статистики');
+    } else {
+      subtitleParts.add(
+          'точность ${(ov.accuracy * 100).toStringAsFixed(0)}%');
+    }
+    if (ov.overdueCount > 0) {
+      subtitleParts.add('${ov.overdueCount} просрочено');
+    }
+    if (ov.maxWrongInRow >= 2) {
+      subtitleParts.add('серия ${ov.maxWrongInRow}');
+    }
+    subtitleParts.add('${ov.moves.length} ходов');
+
+    return ListTile(
+      leading: Icon(Icons.circle, color: statusColor, size: 14),
+      title: Text(
+        ov.moves.join(' '),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+      ),
+      subtitle: Text(subtitleParts.join(' · ')),
+      trailing: ov.isCompleted
+          ? const Icon(Icons.check_circle, color: Colors.green)
+          : null,
+      onTap: () {
+        _training.startLineByIndex(ov.index);
+        Navigator.pop(ctx);
+      },
     );
   }
 
@@ -133,6 +275,14 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
             icon: const Icon(Icons.upload_file),
             tooltip: 'Загрузить PGN',
             onPressed: _pickAndLoadPgn,
+          ),
+          AnimatedBuilder(
+            animation: _training,
+            builder: (context, _) => IconButton(
+              icon: const Icon(Icons.list_alt),
+              tooltip: 'Все линии',
+              onPressed: _training.isLoaded ? _showLinesOverview : null,
+            ),
           ),
           AnimatedBuilder(
             animation: _training,
@@ -169,7 +319,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final availableWidth = constraints.maxWidth - 24;
-            final availableHeight = constraints.maxHeight - 320;
+            final availableHeight = constraints.maxHeight - 360;
             final minAvailable = availableWidth < availableHeight
                 ? availableWidth
                 : availableHeight;
@@ -177,7 +327,8 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
 
             return SingleChildScrollView(
               child: ConstrainedBox(
-                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                constraints:
+                BoxConstraints(minHeight: constraints.maxHeight),
                 child: Center(
                   child: AnimatedBuilder(
                     animation: _training,
@@ -255,18 +406,39 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
       fg = Colors.black87;
     }
 
+    final reason = _training.lastSelectionReason;
+    final showReason = reason != null &&
+        (_training.session?.playIndex ?? 0) == 0 &&
+        _training.isUserTurn;
+
     return Container(
       width: double.infinity,
       color: bg,
       padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
-      child: Text(
-        _training.feedback ?? '',
-        textAlign: TextAlign.center,
-        style: TextStyle(
-          fontSize: 16,
-          fontWeight: FontWeight.w600,
-          color: fg,
-        ),
+      child: Column(
+        children: [
+          Text(
+            _training.feedback ?? '',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: fg,
+            ),
+          ),
+          if (showReason) ...[
+            const SizedBox(height: 4),
+            Text(
+              reason,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 11,
+                fontStyle: FontStyle.italic,
+                color: fg.withOpacity(0.75),
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -286,7 +458,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 Text(
-                  'Отработано: ${_training.completedLines}/${_training.totalLines}',
+                  'Готово: ${_training.completedLines}/${_training.totalLines}',
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 Text(
@@ -344,7 +516,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
                       : Icons.skip_next),
                   label: Text(
                     _training.isAllFinished
-                        ? 'Начать заново'
+                        ? 'Повторить'
                         : _training.isLineFinished
                         ? 'Следующий вариант'
                         : 'Пропустить линию',
@@ -373,11 +545,11 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
       if (diff.inMinutes < 1) {
         lastSeenLabel = 'только что';
       } else if (diff.inHours < 1) {
-        lastSeenLabel = '${diff.inMinutes} мин назад';
+        lastSeenLabel = '${diff.inMinutes} мин';
       } else if (diff.inDays < 1) {
-        lastSeenLabel = '${diff.inHours} ч назад';
+        lastSeenLabel = '${diff.inHours} ч';
       } else {
-        lastSeenLabel = '${diff.inDays} дн назад';
+        lastSeenLabel = '${diff.inDays} дн';
       }
     }
 
@@ -414,8 +586,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text('$label: ',
-              style: TextStyle(fontSize: 12, color: color)),
+          Text('$label: ', style: TextStyle(fontSize: 12, color: color)),
           Text(
             value,
             style: TextStyle(

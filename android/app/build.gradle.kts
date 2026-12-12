@@ -6,8 +6,8 @@ plugins {
 
 android {
     namespace = "com.example.chess_trainer"
-    compileSdk = flutter.compileSdkVersion
-    ndkVersion = "28.0.13004108"
+    compileSdk = 36
+    ndkVersion = "28.2.13676358"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

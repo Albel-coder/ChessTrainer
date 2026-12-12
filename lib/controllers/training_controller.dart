@@ -19,6 +19,8 @@ class TrainingController extends ChangeNotifier {
   int _generation = 0;
   String _currentPgnKey = '';
   bool _singleAttempt = false;
+  bool _autoStartAtWeakMove = true;
+  LineSelectionMode _selectionMode = LineSelectionMode.srs;
 
   // ---------- Геттеры ----------
   TrainingSession? get session => _session;
@@ -35,6 +37,12 @@ class TrainingController extends ChangeNotifier {
   List<String> get playedMoves => _session?.playedMoves ?? const [];
   int get currentLineNumber => (_session?.currentLineIndex ?? -1) + 1;
   bool get singleAttempt => _singleAttempt;
+  bool get autoStartAtWeakMove => _autoStartAtWeakMove;
+  LineSelectionMode get selectionMode => _selectionMode;
+  String? get lastSelectionReason => _session?.lastSelectionReason;
+  int get dueMovesCount => _session?.dueMovesCount ?? 0;
+  List<LineOverview> get lineOverviews =>
+      _session?.getLineOverviews() ?? const [];
 
   bool get isUserTurn => _session?.isUserTurn ?? false;
   bool get isLineFinished => _session?.isLineFinished ?? false;
@@ -53,10 +61,7 @@ class TrainingController extends ChangeNotifier {
     final uci = _session?.correctMoveUci;
     if (uci == null || uci.length < 4) return const [];
     return [
-      BoardArrow(
-        from: uci.substring(0, 2),
-        to: uci.substring(2, 4),
-      ),
+      BoardArrow(from: uci.substring(0, 2), to: uci.substring(2, 4)),
     ];
   }
 
@@ -71,10 +76,19 @@ class TrainingController extends ChangeNotifier {
     super.dispose();
   }
 
+  // ---------- Настройки ----------
+
   Future<void> _loadSettings() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       _singleAttempt = prefs.getBool('singleAttempt') ?? false;
+      _autoStartAtWeakMove =
+          prefs.getBool('autoStartAtWeakMove') ?? true;
+      final modeStr = prefs.getString('selectionMode') ?? 'srs';
+      _selectionMode = LineSelectionMode.values.firstWhere(
+            (m) => m.name == modeStr,
+        orElse: () => LineSelectionMode.srs,
+      );
       notifyListeners();
     } catch (_) {}
   }
@@ -85,6 +99,26 @@ class TrainingController extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('singleAttempt', value);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  Future<void> setAutoStartAtWeakMove(bool value) async {
+    _autoStartAtWeakMove = value;
+    _session?.setAutoStartAtWeakMove(value);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('autoStartAtWeakMove', value);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  Future<void> setSelectionMode(LineSelectionMode mode) async {
+    _selectionMode = mode;
+    _session?.setSelectionMode(mode);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('selectionMode', mode.name);
     } catch (_) {}
     notifyListeners();
   }
@@ -124,6 +158,8 @@ class TrainingController extends ChangeNotifier {
         singleAttempt: _singleAttempt,
         initialStats: stats,
       );
+      _session!.setSelectionMode(_selectionMode);
+      _session!.setAutoStartAtWeakMove(_autoStartAtWeakMove);
       _isLoaded = true;
       _startNextLine();
     } catch (e, st) {
@@ -155,8 +191,8 @@ class TrainingController extends ChangeNotifier {
       restartAll();
       return;
     }
-    final skip =
-        _session!.isUserTurn || _session!.state == TrainingState.opponentTurn;
+    final skip = _session!.isUserTurn ||
+        _session!.state == TrainingState.opponentTurn;
     _generation++;
     _session!.startNextLine(skipCurrent: skip);
     _syncBoardToSession();
@@ -176,8 +212,17 @@ class TrainingController extends ChangeNotifier {
   void restartAll() {
     if (_session == null) return;
     _generation++;
-    _session!.resetProgress();
+    _session!.restartAll();
     _startNextLine();
+  }
+
+  void startLineByIndex(int index) {
+    if (_session == null) return;
+    _generation++;
+    _session!.startLineByIndex(index);
+    _syncBoardToSession();
+    notifyListeners();
+    _maybeOpponentMove();
   }
 
   void _startNextLine() {
@@ -259,7 +304,6 @@ class TrainingController extends ChangeNotifier {
     final currentFen = boardController.getFen();
     final expectedFen = _session!.expectedFenAfterUserMove;
 
-    // Эхо loadFen — позиция не изменилась.
     if (expectedFen != null &&
         _fensEquivalent(currentFen, _session!.currentFen)) {
       return;
@@ -286,7 +330,6 @@ class TrainingController extends ChangeNotifier {
     notifyListeners();
 
     if (_singleAttempt) {
-      // Показываем позицию после правильного хода + стрелку → пауза → переход.
       _boardLocked = true;
       final correctFen = _session!.expectedFenAfterUserMove;
       if (correctFen != null) {
@@ -304,7 +347,6 @@ class TrainingController extends ChangeNotifier {
         _maybeOpponentMove();
       });
     } else {
-      // Multi-attempt: откат доски, ждём повторной попытки.
       _syncBoardToSession();
     }
   }
