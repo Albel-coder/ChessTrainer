@@ -3,8 +3,6 @@ import 'package:dartchess/dartchess.dart';
 import '../models/opening_tree.dart';
 
 class PgnParser {
-  /// Парсит первую партию PGN в дерево OpeningNode.
-  /// Поддерживает `[FEN "..."]` — тренировка начинается с указанной позиции.
   static OpeningNode parse(String pgnString) {
     final firstGame = _extractFirstGame(pgnString);
     final game = PgnGame.parsePgn(firstGame);
@@ -13,14 +11,8 @@ class PgnParser {
     final fenHeader = _extractFenHeader(firstGame);
     if (fenHeader != null) {
       try {
-        // dartchess 0.15.0: Chess.fromFen отсутствует,
-        // используем Chess.fromSetup(Setup.parseFen(...)).
         startPosition = Chess.fromSetup(Setup.parseFen(fenHeader));
       } catch (_) {
-        // Невалидный FEN — откатываемся к стандартной позиции.
-        // Если PgnGame уже принял этот FEN, мы всё равно можем построить
-        // дерево — но позиции после SAN будут неверны. Поэтому в
-        // loadPgn выше есть try/catch, а здесь просто fallback.
         startPosition = Chess.initial;
       }
     }

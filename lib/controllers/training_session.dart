@@ -1,6 +1,7 @@
 // lib/controllers/training_session.dart
 import 'package:dartchess/dartchess.dart' show Side;
 import '../models/opening_tree.dart';
+import '../models/move_stats.dart';
 
 enum TrainingState {
   idle,
@@ -10,10 +11,30 @@ enum TrainingState {
   allFinished,
 }
 
+enum MistakeType { none, soft, hard }
+
+class MoveAttemptResult {
+  final bool correct;
+  final MistakeType mistakeType;
+  final String? correctMoveSan;
+  final String? correctMoveUci;
+  final MoveStats? stats;
+
+  const MoveAttemptResult({
+    required this.correct,
+    this.mistakeType = MistakeType.none,
+    this.correctMoveSan,
+    this.correctMoveUci,
+    this.stats,
+  });
+}
+
 class TrainingSession {
   final OpeningNode root;
   final bool playAsWhite;
   final List<List<String>> allLines;
+
+  bool singleAttempt;
 
   final Set<int> _completedLines = {};
 
@@ -26,9 +47,19 @@ class TrainingSession {
   TrainingState state = TrainingState.idle;
   String? feedback;
   String? hintMove;
+  String? _correctMoveUci;
+  MistakeType _lastMistakeType = MistakeType.none;
 
-  TrainingSession(this.root, {required this.playAsWhite})
-      : allLines = root.getAllLines();
+  final Map<String, MoveStats> _moveStats = {};
+
+  TrainingSession(
+      this.root, {
+        required this.playAsWhite,
+        this.singleAttempt = false,
+        Map<String, MoveStats>? initialStats,
+      }) : allLines = root.getAllLines() {
+    if (initialStats != null) _moveStats.addAll(initialStats);
+  }
 
   // ---------- Геттеры ----------
   int get totalLines => allLines.length;
@@ -48,34 +79,38 @@ class TrainingSession {
   bool get isLineFinished => state == TrainingState.lineFinished;
   bool get isAllFinished => state == TrainingState.allFinished;
 
-  /// SAN ожидаемого хода пользователя.
+  String? get correctMoveUci => _correctMoveUci;
+  MistakeType get lastMistakeType => _lastMistakeType;
+  Map<String, MoveStats> get moveStats => Map.unmodifiable(_moveStats);
+
   String? get expectedUserMoveSan =>
       isUserTurn && _playIndex < _targetLine.length
           ? _targetLine[_playIndex]
           : null;
 
-  /// SAN ожидаемого хода соперника.
   String? get expectedOpponentMoveSan =>
       state == TrainingState.opponentTurn && _playIndex < _targetLine.length
           ? _targetLine[_playIndex]
           : null;
 
-  /// FEN позиции, которая должна быть на доске прямо сейчас.
   String get currentFen {
     if (!isLineActive) return root.position.fen;
     final node = root.nodeAtPath(playedMoves);
     return node?.position.fen ?? root.position.fen;
   }
 
-  /// FEN после ожидаемого хода пользователя. Используется для валидации.
   String? get expectedFenAfterUserMove =>
       isUserTurn ? _fenAfterMoveAt(_playIndex) : null;
 
-  /// FEN после ожидаемого хода соперника.
   String? get expectedFenAfterOpponentMove =>
       state == TrainingState.opponentTurn
           ? _fenAfterMoveAt(_playIndex)
           : null;
+
+  MoveStats? get currentMoveStats {
+    if (!isUserTurn) return null;
+    return _moveStats[currentFen];
+  }
 
   String? _fenAfterMoveAt(int index) {
     if (index >= _targetLine.length) return null;
@@ -94,8 +129,6 @@ class TrainingSession {
 
   // ---------- Управление линиями ----------
 
-  /// Начинает следующую неотработанную линию.
-  /// [skipCurrent] — исключить текущую (для кнопки «Пропустить линию»).
   bool startNextLine({bool skipCurrent = false}) {
     final n = allLines.length;
     if (n == 0) {
@@ -147,6 +180,13 @@ class TrainingSession {
     state = TrainingState.idle;
     feedback = null;
     hintMove = null;
+    _correctMoveUci = null;
+    _lastMistakeType = MistakeType.none;
+    // _moveStats НЕ очищаем — SRS-прогресс переживает reset.
+  }
+
+  void clearAllStats() {
+    _moveStats.clear();
   }
 
   void _beginLine(int index) {
@@ -154,14 +194,69 @@ class TrainingSession {
     _targetLine = allLines[index];
     _playIndex = 0;
     hintMove = null;
+    _correctMoveUci = null;
+    _lastMistakeType = MistakeType.none;
     _updateStateFromTurn();
   }
 
   // ---------- Ходы ----------
 
-  void advanceUserMove() {
-    if (!isUserTurn) return;
+  MoveAttemptResult submitUserMove(String playedFen) {
+    if (!isUserTurn) {
+      return const MoveAttemptResult(correct: false);
+    }
+    final positionBefore = root.nodeAtPath(playedMoves)?.position;
+    if (positionBefore == null) {
+      return const MoveAttemptResult(correct: false);
+    }
+
+    final fenBefore = currentFen;
+    final expectedSan = _targetLine[_playIndex];
+    final expectedMove = positionBefore.parseSan(expectedSan);
+    final expectedFen = expectedMove != null
+        ? positionBefore.play(expectedMove).fen
+        : null;
+
+    final stats = _moveStats.putIfAbsent(fenBefore, () => MoveStats());
+
+    if (expectedFen != null && _fensEquivalent(playedFen, expectedFen)) {
+      stats.recordCorrect();
+      _playIndex++;
+      _correctMoveUci = null;
+      _lastMistakeType = MistakeType.none;
+      feedback = null;
+      _updateStateFromTurn();
+      return MoveAttemptResult(
+        correct: true,
+        stats: stats,
+        correctMoveSan: expectedSan,
+        correctMoveUci: expectedMove?.uci,
+      );
+    }
+
+    final mistakeType = _detectMistakeType(playedFen);
+    stats.recordWrong();
+    _totalMistakes++;
+    _lastMistakeType = mistakeType;
+    _correctMoveUci = expectedMove?.uci;
+    feedback = mistakeType == MistakeType.soft
+        ? 'Этот ход есть в другом варианте. Попробуйте найти правильный для этой ветки.'
+        : 'Ошибка! Этот ход не по теории.';
+    return MoveAttemptResult(
+      correct: false,
+      mistakeType: mistakeType,
+      correctMoveSan: expectedSan,
+      correctMoveUci: expectedMove?.uci,
+      stats: stats,
+    );
+  }
+
+  /// В single-attempt режиме после ошибки принудительно двигаемся дальше.
+  void skipAfterMistake() {
+    if (state != TrainingState.userTurn) return;
     _playIndex++;
+    _correctMoveUci = null;
+    _lastMistakeType = MistakeType.none;
     feedback = null;
     _updateStateFromTurn();
   }
@@ -170,11 +265,6 @@ class TrainingSession {
     if (state != TrainingState.opponentTurn) return;
     _playIndex++;
     _updateStateFromTurn();
-  }
-
-  void recordMistake() {
-    _totalMistakes++;
-    feedback = 'Ошибка! Этот ход не по теории.';
   }
 
   void _updateStateFromTurn() {
@@ -211,5 +301,27 @@ class TrainingSession {
 
   void clearHint() {
     hintMove = null;
+  }
+
+  // ---------- Диагностика ошибок ----------
+
+  MistakeType _detectMistakeType(String playedFen) {
+    final currentNode = root.nodeAtPath(playedMoves);
+    if (currentNode == null) return MistakeType.hard;
+    for (final child in currentNode.children.values) {
+      if (_fensEquivalent(child.position.fen, playedFen)) {
+        return MistakeType.soft;
+      }
+    }
+    return MistakeType.hard;
+  }
+
+  bool _fensEquivalent(String a, String b) =>
+      _normalizeFen(a) == _normalizeFen(b);
+
+  String _normalizeFen(String fen) {
+    final parts = fen.trim().split(RegExp(r'\s+'));
+    if (parts.length < 3) return fen.trim();
+    return '${parts[0]} ${parts[1]} ${parts[2]}';
   }
 }

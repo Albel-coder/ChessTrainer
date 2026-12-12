@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_chess_board/flutter_chess_board.dart' hide Color;
 import 'package:file_picker/file_picker.dart';
 import 'controllers/training_controller.dart';
+import 'controllers/training_session.dart' show MistakeType;
 
 void main() => runApp(const MyApp());
 
@@ -69,13 +70,56 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
         ),
       );
       if (choice == null) return;
-      _training.loadPgn(pgn, playAsWhite: choice);
+      await _training.loadPgn(pgn, playAsWhite: choice);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Ошибка загрузки файла: $e')),
       );
     }
+  }
+
+  Future<void> _showSettings() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('Настройки тренировки'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SwitchListTile(
+                title: const Text('Одна попытка'),
+                subtitle: const Text(
+                    'После ошибки сразу переходим к следующему ходу, '
+                        'показывая стрелку правильного ответа.'),
+                value: _training.singleAttempt,
+                onChanged: (v) {
+                  _training.toggleSingleAttempt(v);
+                  setLocal(() {});
+                },
+              ),
+              ListTile(
+                title: const Text('Очистить статистику'),
+                subtitle: const Text(
+                    'Удаляет SRS-прогресс для этого PGN.'),
+                trailing: const Icon(Icons.delete_outline),
+                onTap: () async {
+                  await _training.clearStats();
+                  if (ctx.mounted) Navigator.pop(ctx);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Закрыть'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -106,6 +150,14 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
               onPressed: _training.flipBoard,
             ),
           ),
+          AnimatedBuilder(
+            animation: _training,
+            builder: (context, _) => IconButton(
+              icon: const Icon(Icons.settings),
+              tooltip: 'Настройки',
+              onPressed: _training.isLoaded ? _showSettings : null,
+            ),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: 'Сбросить всё',
@@ -117,7 +169,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final availableWidth = constraints.maxWidth - 24;
-            final availableHeight = constraints.maxHeight - 280;
+            final availableHeight = constraints.maxHeight - 320;
             final minAvailable = availableWidth < availableHeight
                 ? availableWidth
                 : availableHeight;
@@ -141,9 +193,10 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
                               controller: _training.boardController,
                               boardColor: BoardColor.brown,
                               boardOrientation: _training.boardOrientation,
-                              arrows: const [],
+                              arrows: _training.arrows,
                               enableUserMoves: _training.isLoaded &&
-                                  _training.isUserTurn,
+                                  _training.isUserTurn &&
+                                  !_training.isBoardLocked,
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -179,6 +232,7 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
       );
     }
 
+    final mistakeType = _training.session?.lastMistakeType;
     final Color bg;
     final Color fg;
     if (_training.isAllFinished) {
@@ -187,6 +241,12 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
     } else if (_training.isLineFinished) {
       bg = Colors.blue.shade100;
       fg = Colors.blue.shade900;
+    } else if (mistakeType == MistakeType.soft) {
+      bg = Colors.amber.shade100;
+      fg = Colors.amber.shade900;
+    } else if (mistakeType == MistakeType.hard) {
+      bg = Colors.red.shade100;
+      fg = Colors.red.shade900;
     } else if (_training.isUserTurn) {
       bg = Colors.indigo.shade50;
       fg = Colors.indigo.shade900;
@@ -233,8 +293,9 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
                   'Ошибок: ${_training.mistakes}',
                   style: TextStyle(
                     fontWeight: FontWeight.w600,
-                    color:
-                    _training.mistakes > 0 ? Colors.red : Colors.black87,
+                    color: _training.mistakes > 0
+                        ? Colors.red
+                        : Colors.black87,
                   ),
                 ),
               ],
@@ -247,6 +308,8 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
               backgroundColor: Colors.grey.shade300,
               color: Colors.indigo,
             ),
+            const SizedBox(height: 8),
+            _buildMoveStatsRow(),
             if (_training.hint != null) ...[
               const SizedBox(height: 8),
               Text(
@@ -291,6 +354,77 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildMoveStatsRow() {
+    final accuracy = _training.currentAccuracy;
+    final wrongInRow = _training.currentWrongInRow;
+    final lastSeen = _training.currentLastSeen;
+
+    if (accuracy == null && wrongInRow == 0 && lastSeen == null) {
+      return const SizedBox.shrink();
+    }
+
+    String lastSeenLabel = '—';
+    if (lastSeen != null) {
+      final diff = DateTime.now().difference(lastSeen);
+      if (diff.inMinutes < 1) {
+        lastSeenLabel = 'только что';
+      } else if (diff.inHours < 1) {
+        lastSeenLabel = '${diff.inMinutes} мин назад';
+      } else if (diff.inDays < 1) {
+        lastSeenLabel = '${diff.inHours} ч назад';
+      } else {
+        lastSeenLabel = '${diff.inDays} дн назад';
+      }
+    }
+
+    return Wrap(
+      spacing: 12,
+      alignment: WrapAlignment.center,
+      children: [
+        if (accuracy != null)
+          _statChip(
+            'Accuracy',
+            '${(accuracy * 100).toStringAsFixed(0)}%',
+            accuracy >= 0.7 ? Colors.green : Colors.orange,
+          ),
+        if (wrongInRow > 0)
+          _statChip(
+            'Wrong in row',
+            '$wrongInRow',
+            wrongInRow >= 2 ? Colors.red : Colors.orange,
+          ),
+        if (lastSeen != null)
+          _statChip('Last seen', lastSeenLabel, Colors.blueGrey),
+      ],
+    );
+  }
+
+  Widget _statChip(String label, String value, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.15),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withOpacity(0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('$label: ',
+              style: TextStyle(fontSize: 12, color: color)),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
+        ],
       ),
     );
   }

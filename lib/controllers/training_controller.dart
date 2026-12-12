@@ -1,8 +1,11 @@
 // lib/controllers/training_controller.dart
+import 'dart:async';
 import 'package:dartchess/dartchess.dart' show Chess;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_chess_board/flutter_chess_board.dart' hide Chess;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/pgn_parser.dart';
+import '../services/storage_services.dart';
 import 'training_session.dart';
 
 class TrainingController extends ChangeNotifier {
@@ -14,10 +17,13 @@ class TrainingController extends ChangeNotifier {
   PlayerColor _boardOrientation = PlayerColor.white;
   String? _error;
   int _generation = 0;
+  String _currentPgnKey = '';
+  bool _singleAttempt = false;
 
   // ---------- Геттеры ----------
   TrainingSession? get session => _session;
   bool get isLoaded => _isLoaded;
+  bool get isBoardLocked => _boardLocked;
   String? get error => _error;
   int get totalLines => _session?.totalLines ?? 0;
   int get completedLines => _session?.completedLinesCount ?? 0;
@@ -28,6 +34,7 @@ class TrainingController extends ChangeNotifier {
   PlayerColor get boardOrientation => _boardOrientation;
   List<String> get playedMoves => _session?.playedMoves ?? const [];
   int get currentLineNumber => (_session?.currentLineIndex ?? -1) + 1;
+  bool get singleAttempt => _singleAttempt;
 
   bool get isUserTurn => _session?.isUserTurn ?? false;
   bool get isLineFinished => _session?.isLineFinished ?? false;
@@ -37,8 +44,25 @@ class TrainingController extends ChangeNotifier {
   bool get canRestartLine => _session?.isLineActive ?? false;
   bool get canStartNextLine => _session != null;
 
+  double? get currentAccuracy => _session?.currentMoveStats?.accuracy;
+  int get currentWrongInRow =>
+      _session?.currentMoveStats?.wrongInRow ?? 0;
+  DateTime? get currentLastSeen => _session?.currentMoveStats?.lastSeen;
+
+  List<BoardArrow> get arrows {
+    final uci = _session?.correctMoveUci;
+    if (uci == null || uci.length < 4) return const [];
+    return [
+      BoardArrow(
+        from: uci.substring(0, 2),
+        to: uci.substring(2, 4),
+      ),
+    ];
+  }
+
   TrainingController() {
     boardController.addListener(_onBoardChanged);
+    _loadSettings();
   }
 
   @override
@@ -47,9 +71,27 @@ class TrainingController extends ChangeNotifier {
     super.dispose();
   }
 
+  Future<void> _loadSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _singleAttempt = prefs.getBool('singleAttempt') ?? false;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> toggleSingleAttempt(bool value) async {
+    _singleAttempt = value;
+    _session?.singleAttempt = value;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('singleAttempt', value);
+    } catch (_) {}
+    notifyListeners();
+  }
+
   // ---------- Загрузка ----------
 
-  void loadPgn(String pgn, {bool playAsWhite = true}) {
+  Future<void> loadPgn(String pgn, {bool playAsWhite = true}) async {
     _error = null;
     _session = null;
     _isLoaded = false;
@@ -71,9 +113,17 @@ class TrainingController extends ChangeNotifier {
         return;
       }
 
+      _currentPgnKey = _hashPgn(pgn);
+      final stats = await StorageService.loadStats(_currentPgnKey);
+
       _boardOrientation =
       playAsWhite ? PlayerColor.white : PlayerColor.black;
-      _session = TrainingSession(root, playAsWhite: playAsWhite);
+      _session = TrainingSession(
+        root,
+        playAsWhite: playAsWhite,
+        singleAttempt: _singleAttempt,
+        initialStats: stats,
+      );
       _isLoaded = true;
       _startNextLine();
     } catch (e, st) {
@@ -83,9 +133,22 @@ class TrainingController extends ChangeNotifier {
     }
   }
 
+  String _hashPgn(String pgn) {
+    var h = 0;
+    for (var i = 0; i < pgn.length; i++) {
+      h = 0x1fffffff & (h * 31 + pgn.codeUnitAt(i));
+    }
+    return h.toRadixString(16);
+  }
+
+  void _saveStatsAsync() {
+    if (_session == null) return;
+    unawaited(
+        StorageService.saveStats(_currentPgnKey, _session!.moveStats));
+  }
+
   // ---------- Управление линиями ----------
 
-  /// Переход к следующей линии. Если текущая не завершена — пропускает.
   void nextLine() {
     if (_session == null) return;
     if (_session!.isAllFinished) {
@@ -152,8 +215,6 @@ class TrainingController extends ChangeNotifier {
       final targetFen = _session!.expectedFenAfterOpponentMove;
 
       if (oppSan == null || targetFen == null) {
-        debugPrint(
-            'Cannot compute opponent move (san=$oppSan, fen=$targetFen)');
         _session!.advanceOpponentMove();
         notifyListeners();
         return;
@@ -165,9 +226,7 @@ class TrainingController extends ChangeNotifier {
         if (!_fensEquivalent(boardController.getFen(), targetFen)) {
           boardController.loadFen(targetFen);
         }
-      } catch (e) {
-        debugPrint(
-            'Opponent move SAN "$oppSan" failed: $e — fallback to FEN');
+      } catch (_) {
         boardController.loadFen(targetFen);
       }
       _boardLocked = false;
@@ -200,15 +259,17 @@ class TrainingController extends ChangeNotifier {
     final currentFen = boardController.getFen();
     final expectedFen = _session!.expectedFenAfterUserMove;
 
-    // Защита от «эха» loadFen: если позиция не изменилась — игнорируем.
+    // Эхо loadFen — позиция не изменилась.
     if (expectedFen != null &&
         _fensEquivalent(currentFen, _session!.currentFen)) {
       return;
     }
 
-    if (expectedFen != null && _fensEquivalent(currentFen, expectedFen)) {
+    final result = _session!.submitUserMove(currentFen);
+    _saveStatsAsync();
+
+    if (result.correct) {
       debugPrint('✓ User move correct: $currentFen');
-      _session!.advanceUserMove();
       notifyListeners();
 
       if (_session!.state == TrainingState.opponentTurn) {
@@ -216,22 +277,39 @@ class TrainingController extends ChangeNotifier {
       } else if (_session!.state == TrainingState.lineFinished) {
         _scheduleAutoNext();
       }
-    } else {
-      debugPrint(
-          '✗ User move wrong. Got: $currentFen\n  Expected: $expectedFen');
-      _session!.recordMistake();
-      _syncBoardToSession();
+      return;
+    }
+
+    debugPrint(
+        '✗ User move wrong. Got: $currentFen\n  Expected: $expectedFen\n'
+            '  Type: ${result.mistakeType.name}');
+    notifyListeners();
+
+    if (_singleAttempt) {
+      // Показываем позицию после правильного хода + стрелку → пауза → переход.
+      _boardLocked = true;
+      final correctFen = _session!.expectedFenAfterUserMove;
+      if (correctFen != null) {
+        boardController.loadFen(correctFen);
+      }
       notifyListeners();
+
+      final gen = _generation;
+      Future.delayed(const Duration(milliseconds: 1200), () {
+        if (gen != _generation) return;
+        if (_session == null) return;
+        _session!.skipAfterMistake();
+        _syncBoardToSession();
+        notifyListeners();
+        _maybeOpponentMove();
+      });
+    } else {
+      // Multi-attempt: откат доски, ждём повторной попытки.
+      _syncBoardToSession();
     }
   }
 
   // ---------- Сравнение FEN ----------
-  //
-  // Сравниваем только доску, сторону и рокировки.
-  // En passant (поле 4) игнорируется: chess.dart (flutter_chess_board)
-  // и dartchess трактуют её по-разному после двойного хода пешки
-  // (старый и новый FEN-стандарты).
-  // Полушаги и номер хода (поля 5–6) для валидации хода не нужны.
 
   bool _fensEquivalent(String fen1, String fen2) =>
       _normalizeFen(fen1) == _normalizeFen(fen2);
@@ -263,6 +341,12 @@ class TrainingController extends ChangeNotifier {
     _boardLocked = true;
     boardController.loadFen(Chess.initial.fen);
     _boardLocked = false;
+    notifyListeners();
+  }
+
+  Future<void> clearStats() async {
+    _session?.clearAllStats();
+    await StorageService.clearStats(_currentPgnKey);
     notifyListeners();
   }
 
