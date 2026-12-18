@@ -1,6 +1,6 @@
 // lib/controllers/training_controller.dart
 import 'dart:async';
-import 'package:dartchess/dartchess.dart' show Chess;
+import 'package:dartchess_webok/dartchess_webok.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_chess_board/flutter_chess_board.dart' hide Chess;
 import 'package:shared_preferences/shared_preferences.dart';

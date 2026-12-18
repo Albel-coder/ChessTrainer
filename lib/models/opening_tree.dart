@@ -1,5 +1,5 @@
 // lib/models/opening_tree.dart
-import 'package:dartchess/dartchess.dart';
+import 'package:dartchess_webok/dartchess_webok.dart';
 
 class OpeningNode {
   final String san;

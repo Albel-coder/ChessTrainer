@@ -1,6 +1,6 @@
 // lib/controllers/training_session.dart
 import 'dart:math';
-import 'package:dartchess/dartchess.dart' show Side;
+import 'package:dartchess_webok/dartchess_webok.dart';
 import '../models/opening_tree.dart';
 import '../models/move_stats.dart';
 

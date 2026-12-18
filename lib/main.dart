@@ -44,13 +44,14 @@ class _ChessBoardScreenState extends State<ChessBoardScreen> {
 
   Future<void> _pickAndLoadPgn() async {
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final file = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: ['pgn', 'txt'],
-        withData: true,
       );
-      if (result == null || result.files.single.bytes == null) return;
-      final pgn = utf8.decode(result.files.single.bytes!);
+      if (file == null) return;
+
+      final bytes = await file.readAsBytes();
+      final pgn = utf8.decode(bytes);
 
       if (!mounted) return;
       final choice = await _askSide();

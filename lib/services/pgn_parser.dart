@@ -1,5 +1,5 @@
 // lib/services/pgn_parser.dart
-import 'package:dartchess/dartchess.dart';
+import 'package:dartchess_webok/dartchess_webok.dart';
 import '../models/opening_tree.dart';
 
 class PgnParser {
